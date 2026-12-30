@@ -1,0 +1,11 @@
+.venv/
+venv/
+.env*
+.streamlit/secrets.toml
+*.db*
+*.sqlite*
+*.log
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store

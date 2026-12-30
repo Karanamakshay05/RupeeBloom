@@ -1,0 +1,74 @@
+# RupeeBloom · Financial Habit Builder & Wealth Growth Tracker
+
+A Streamlit application with a React dashboard for manual INR transactions, financial habits, savings goals, asset and debt valuations, CSV reports, admin analytics and feedback. See [the product requirements](RupeeBloom-PRD.md). Use fictional data for evaluation.
+
+## 1. Run on macOS in VS Code
+
+Install Python 3.12, Git, VS Code and the VS Code Python extension. Extract the ZIP and open the folder containing streamlit_app.py. Open Terminal → New Terminal.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python setup_local.py
+python -m streamlit run streamlit_app.py
+```
+
+Open http://localhost:8501. Use Ctrl+C to stop. For later sessions run the activation and Streamlit commands again. To use the VS Code debugger, select the .venv Python interpreter and choose Run RupeeBloom.
+
+- Register with a name, email and password of at least 12 characters. Registration immediately signs you in. Edit opening cash under Account.
+- For the owner account only, expand Administrator setup during registration and paste ADMIN_CODE from the private .streamlit/secrets.toml file. Leave it blank for ordinary accounts. A code grants admin status on registration only. Keep it private and use a fresh one for deployment.
+- Explore demo uses isolated fictional data. Reloading ends the current session. Sign back in to retrieve saved records.
+- The generated local database and secrets belong on your Mac. Back up the key securely. Losing or changing it makes saved profiles unreadable.
+
+## 2. Publish the code privately on GitHub
+
+In VS Code open Source Control, choose Initialize Repository and stage the files. Review the list before committing. Confirm that .venv, .streamlit/secrets.toml, rupeebloom.db and node_modules are absent. Confirm that frontend/build, requirements.txt and streamlit_app.py are included. Commit and select Publish Branch or Publish to GitHub. Choose a private repo called RupeeBloom. Use the actual branch name shown on GitHub for deployment.
+
+Alternatively, create an empty private repository on GitHub and run these commands from the project folder. Replace YOUR_USERNAME and skip these commands if you already published using VS Code.
+
+```bash
+git init -b main
+git add .
+git status --short
+git commit -m "Build RupeeBloom financial habit and wealth tracker"
+git remote add origin https://github.com/YOUR_USERNAME/RupeeBloom.git
+git push -u origin main
+```
+
+## 3. Prepare persistent cloud storage
+
+Create a dedicated empty PostgreSQL database such as a Neon project. In the database dashboard choose Connect and copy the PostgreSQL connection string, including username, password and SSL settings. Use a database account that can create the two application tables. The app creates rb_users and rb_feedback at first registration. Registration and transactions in the cloud are separate from local records.
+
+Generate independent cloud secrets locally in your activated virtual environment. Never paste the output into chat, source code, GitHub or a screenshot.
+
+```bash
+python cloud_keys.py
+```
+
+Keep the two private lines in a password manager. Do not regenerate them after deployment. Add a third line with the real PostgreSQL connection string as shown below. The following values are examples only.
+
+```toml
+VAULT_KEY = "generated encryption key"
+ADMIN_CODE = "generated private administrator code"
+DATABASE_URL = "postgresql://USER:PASSWORD@HOST/DATABASE?sslmode=require"
+```
+
+Do not use DATABASE_URL = "local" on Streamlit Cloud. Local SQLite is for development only. Without secrets the app intentionally offers a temporary demo only.
+
+## 4. Deploy to Streamlit Community Cloud
+
+1. Open https://share.streamlit.io and connect the GitHub account that owns the repo. Grant access to the private repository.
+2. Choose Create app, select the GitHub deployment option and enter the repository, branch and main file streamlit_app.py at the repository root.
+3. In Advanced settings choose Python 3.12 and paste the three private TOML lines into Secrets. Save and deploy. Keep the app private, then verify the sharing settings.
+4. Register the cloud administrator using the cloud ADMIN_CODE. Register a separate ordinary test user with an empty admin field. Do not share an administrator login.
+5. Record an expense, refresh and sign back in. Check that it persists, that the second account cannot see it, and that non-admin accounts cannot view live admin tools. Check CSV downloads and mobile layout.
+6. When ready, explicitly grant the evaluator access, test the generated streamlit.app URL with a separate account and submit that URL. A private link alone is insufficient.
+
+## Development notes
+
+- streamlit_app.py handles forms, session state and communication with React. store.py handles SQL, validation, Argon2 passwords, encrypted financial profiles, revision checks and access control.
+- The precompiled dashboard is in frontend/build. No Node installation is required to run or deploy. If you edit frontend/src, install Node 22 and run npm ci and npm run build inside frontend. Commit the updated build too. If editing the PRD, copy it into frontend/build as well.
+- Run python -m unittest discover -s tests -v to run the offline repository tests. The Streamlit deployment needs an independent acceptance check with PostgreSQL.
+- Authentication is for a private internship prototype. Emails are not verified. There is no password-recovery service. Avoid real financial data. Before any public rollout add verified sign-up, abuse controls, backup and recovery, monitoring and an independent security review.
+- [Streamlit deployment](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy) · [Secrets](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/secrets-management) · [Neon connections](https://neon.com/docs/connect/connect-from-any-app)
