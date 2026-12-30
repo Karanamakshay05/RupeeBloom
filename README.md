@@ -70,5 +70,22 @@ Do not use DATABASE_URL = "local" on Streamlit Cloud. Local SQLite is for develo
 - streamlit_app.py handles forms, session state and communication with React. store.py handles SQL, validation, Argon2 passwords, encrypted financial profiles, revision checks and access control.
 - The precompiled dashboard is in frontend/build. No Node installation is required to run or deploy. If you edit frontend/src, install Node 22 and run npm ci and npm run build inside frontend. Commit the updated build too. If editing the PRD, copy it into frontend/build as well.
 - Run python -m unittest discover -s tests -v to run the offline repository tests. The Streamlit deployment needs an independent acceptance check with PostgreSQL.
-- Authentication is for a private internship prototype. Emails are not verified. There is no password-recovery service. Avoid real financial data. Before any public rollout add verified sign-up, abuse controls, backup and recovery, monitoring and an independent security review.
+- Authentication is for a private internship prototype. Emails are not verified. Backup codes are available immediately. Email recovery needs an optional sender. Avoid real financial data. Before any public rollout add verified sign-up, abuse controls, backup and recovery, monitoring and an independent security review.
 - [Streamlit deployment](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy) · [Secrets](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/secrets-management) · [Neon connections](https://neon.com/docs/connect/connect-from-any-app)
+
+## Forgot password
+
+The first account operation after updating creates one additional table, rb_recovery. Existing users, roles, balances and secrets are retained. Reopen the app and sign in after the release.
+
+1. While signed in, expand **Account security · Create a backup code** above the dashboard. Confirm your current password, then save the generated code in a password manager. A new code replaces the previous one. Each code works once and expires after one year.
+2. From **Sign in**, select **Forgot password?** Enter the account email, the saved code and the new password twice. Use 12–128 characters. Sign back in and create a fresh backup code. Old sessions are rejected on the next server interaction.
+3. Optional email delivery uses the Brevo transactional API over HTTPS. Set up a verified sender and API key in Brevo. Append these two top-level settings in Streamlit Community Cloud app settings under Secrets. Keep the existing three settings unchanged. For local tests use the ignored .streamlit/secrets.toml file.
+
+```toml
+BREVO_API_KEY = "replace with your private key"
+RESET_FROM_EMAIL = "replace with your verified sender address"
+```
+
+After saving, reopen **Forgot password?** and request an email code. Use the newest eight-digit code within ten minutes. Five incorrect guesses invalidate that email code. Requests are limited to one per minute and three per hour per account. The app gives the same acknowledgement for unknown email addresses. Sending a request does not change an account password. Successful recovery invalidates both kinds of codes. Neither ADMIN_CODE nor VAULT_KEY is a recovery code.
+
+Use a test account and your own inbox to verify real delivery before relying on email recovery. Never put API keys in the repository. Without a saved backup code or configured email delivery, a forgotten password cannot be reset from the sign-in screen. Keep the deployment private until email ownership at registration and broader abuse protections have been reviewed.

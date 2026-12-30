@@ -1,6 +1,8 @@
 """RupeeBloom repository. SQL parameters are always bound separately."""
 from contextlib import contextmanager
 from datetime import datetime, date
+import hashlib
+import secrets
 import hmac
 import json
 import re
@@ -113,6 +115,13 @@ class Store:
                 id TEXT PRIMARY KEY, uid TEXT NOT NULL, message TEXT, created TEXT,
                 resolved INTEGER DEFAULT 0)""")
 
+            sql("""CREATE TABLE IF NOT EXISTS rb_recovery (
+                uid TEXT PRIMARY KEY REFERENCES rb_users(uid) ON DELETE CASCADE,
+                otp TEXT, expires BIGINT DEFAULT 0, attempts INTEGER DEFAULT 0,
+                sent_at BIGINT DEFAULT 0, window_start BIGINT DEFAULT 0, requests INTEGER DEFAULT 0,
+                backup TEXT, backup_until BIGINT DEFAULT 0, backup_attempts INTEGER DEFAULT 0,
+                backup_retry BIGINT DEFAULT 0)""")
+
     @contextmanager
     def connect(self):
         local = self.url == "local"
@@ -139,14 +148,15 @@ class Store:
         admin = bool(code) and hmac.compare_digest(code.encode(),self.code.encode())
         require(not code or admin, "Invalid administrator code.")
         uid = uuid.uuid4().hex
+        hashed = HASHER.hash(password)
         data = dict(name=text(name),opening=0,tx=[],habits=[],goals=[],assets=[])
         with self.connect() as sql:
             result = sql("""INSERT INTO rb_users(uid,name,email,passhash,admin,vault,seen,stats)
                 VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(email) DO NOTHING""",
-                uid,data["name"],email,HASHER.hash(password),int(admin),
+                uid,data["name"],email,hashed,int(admin),
                 self.encrypt(uid,data),str(today()),json.dumps(validate(data)))
             require(result.rowcount == 1, "Could not create this account. Try signing in.")
-        return uid
+        return self._session(uid,hashed)
 
     def login(self, email, password):
         now = int(time.time())
@@ -160,17 +170,106 @@ class Store:
                 valid = False
             if u and valid and not u["locked"]:
                 sql("UPDATE rb_users SET fails=0,retry=0,seen=? WHERE uid=?",str(today()),u["uid"])
-                return u["uid"]
+                return self._session(u["uid"],u["passhash"])
             if u:
                 sql("""UPDATE rb_users SET fails=fails+1,
                     retry=CASE WHEN fails>=4 THEN ? ELSE 0 END WHERE uid=?""",now+300,u["uid"])
         raise ValueError(message)
 
-    def handle(self, uid, action, body=None):
+    @staticmethod
+    def _session(uid, passhash):
+        # Kept only in Python session state. Rotating the password revokes old sessions.
+        return uid, hashlib.sha256(passhash.encode()).digest()
+
+    def _proof(self, uid, purpose, passhash, code):
+        payload = json.dumps([uid, purpose, passhash, code]).encode()
+        return hmac.digest(self.code.encode(), payload, "sha256").hex()
+
+    def backup_code(self, session, password):
+        uid, stamp = session
+        with self.connect() as sql:
+            row = sql("SELECT email,passhash FROM rb_users WHERE uid=? AND locked=0",uid).fetchone()
+        require(row and self._session(uid,row["passhash"]) == session, "Sign in again.")
+        require(self.login(row["email"],password) == session, "Sign in again.")
+        code = secrets.token_hex(16)
+        proof = self._proof(uid,"backup",row["passhash"],code)
+        with self.connect() as sql:
+            sql("""INSERT INTO rb_recovery(uid, backup, backup_until) VALUES(?,?,?)
+                   ON CONFLICT(uid) DO UPDATE SET backup=excluded.backup,
+                   backup_until=excluded.backup_until,backup_attempts=0,backup_retry=0""",uid,proof,int(time.time())+365*86400)
+        return "-".join(code[i:i+4] for i in range(0,len(code),4))
+
+    def request_reset(self, email, deliver):
+        # Executed by a background worker to keep mail timing off the sign-in page.
+        now = int(time.time())
+        with self.connect() as sql:
+            row = sql("SELECT uid,email,passhash FROM rb_users WHERE email=? AND locked=0",
+                      email.strip().lower()).fetchone()
+            if not row:
+                return
+            uid = row["uid"]
+            code = f"{secrets.randbelow(100_000_000):08d}"
+            proof = self._proof(uid,"email",row["passhash"],code)
+            result = sql("""INSERT INTO rb_recovery
+                    (uid,otp,expires,sent_at,window_start,requests,attempts) VALUES(?,?,?,?,?,1,0)
+                    ON CONFLICT(uid) DO UPDATE SET otp=excluded.otp, expires=excluded.expires,
+                    sent_at=excluded.sent_at, attempts=0,
+                    requests=CASE WHEN rb_recovery.window_start<=? THEN 1 ELSE rb_recovery.requests+1 END,
+                    window_start=CASE WHEN rb_recovery.window_start<=? THEN excluded.window_start ELSE rb_recovery.window_start END
+                    WHERE rb_recovery.sent_at<=? AND (rb_recovery.window_start<=? OR rb_recovery.requests<3)""",
+                    uid,proof,now+600,now,now,now-3600,now-3600,now-60,now-3600)
+            if result.rowcount != 1:
+                return
+        try:
+            deliver(row["email"],code)
+        except Exception:
+            # Keep throttling even when the provider refuses a message.
+            with self.connect() as sql:
+                sql("UPDATE rb_recovery SET otp=NULL WHERE uid=? AND otp=?",uid,proof)
+            raise
+
+    def reset_password(self, email, code, password, confirm):
+        require(password == confirm, "Passwords do not match.")
+        require(12 <= len(password) <= 128, "Use 12–128 characters for your new password.")
+        error = "Invalid or expired code. Check the email address and use the latest code."
+        token = code.strip().replace("-","").replace(" ","").lower()
+        via_email = bool(re.fullmatch(r"[0-9]{8}",token))
+        require(via_email or re.fullmatch(r"[0-9a-f]{32}",token),error)
+        with self.connect() as sql:
+            user = sql("SELECT uid,passhash FROM rb_users WHERE email=? AND locked=0",
+                       email.strip().lower()).fetchone()
+            require(user,error)
+            uid, old = user["uid"], user["passhash"]
+            # The write locks this recovery row until commit, including on concurrent requests.
+            now = int(time.time())
+            if via_email:
+                changed = sql("""UPDATE rb_recovery SET attempts=attempts+1
+                              WHERE uid=? AND otp IS NOT NULL AND expires>? AND attempts<5""",uid,now)
+            else:
+                changed = sql("""UPDATE rb_recovery SET backup_attempts=CASE WHEN backup_attempts>=4 THEN 0 ELSE backup_attempts+1 END,
+                              backup_retry=CASE WHEN backup_attempts>=4 THEN ? ELSE 0 END
+                              WHERE uid=? AND backup IS NOT NULL AND backup_until>? AND backup_retry<=?""",
+                              now+300,uid,now,now)
+            require(changed.rowcount == 1,error)
+            saved = sql("SELECT otp,backup FROM rb_recovery WHERE uid=?",uid).fetchone()
+            proof = self._proof(uid,"email" if via_email else "backup",old,token)
+            if hmac.compare_digest(saved["otp" if via_email else "backup"],proof):
+                changed = sql("""UPDATE rb_users SET passhash=?, fails=0, retry=0
+                              WHERE uid=? AND passhash=? AND locked=0""",HASHER.hash(password),uid,old)
+                require(changed.rowcount == 1,error)
+                sql("""UPDATE rb_recovery SET otp=NULL,backup=NULL,backup_attempts=0,
+                       backup_retry=0 WHERE uid=?""",uid)
+                return
+        # Raise after commit so a wrong guess still consumes one attempt.
+        raise ValueError(error)
+
+    def handle(self, session, action, body=None):
+        uid, stamp = session
         body = body or {}
         with self.connect() as sql:
             u = sql("SELECT * FROM rb_users WHERE uid=?",uid).fetchone()
             require(u and not u["locked"],"Account unavailable. Sign out and contact the administrator.")
+            require(hmac.compare_digest(stamp,self._session(uid,u["passhash"])[1]),"Please sign in again.")
             if action == "load":
                 owner, data = json.loads(self.cipher.decrypt(u["vault"].encode()))
                 require(owner == uid)

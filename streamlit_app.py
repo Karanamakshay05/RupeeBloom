@@ -1,4 +1,9 @@
 """Streamlit entry point. The bundled React component never receives database secrets."""
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPSConnection
+import json
+import logging
+from threading import BoundedSemaphore
 from pathlib import Path
 import time
 import uuid
@@ -32,6 +37,108 @@ def start(uid):
     st.rerun()
 
 
+@st.cache_resource
+def outbox():
+    # Keep provider latency out of the UI. Bound concurrent requests and queued work.
+    return ThreadPoolExecutor(max_workers=2), BoundedSemaphore(12)
+
+
+def request_email(db, email, api_key, sender):
+    pool, slots = outbox()
+    if not slots.acquire(blocking=False):
+        return
+
+    def deliver(address, code):
+        content = {
+            "sender": {"name": "RupeeBloom", "email": sender},
+            "to": [{"email": address}],
+            "subject": "Your RupeeBloom password reset code",
+            "textContent": (
+                f"Your RupeeBloom password reset code is {code}. It expires in 10 minutes. "
+                "Use it only in the app. Do not share it. If you did not request this, "
+                "ignore the message. Your password has not changed."
+            ),
+        }
+        connection = HTTPSConnection("api.brevo.com",timeout=10)
+        try:
+            connection.request("POST","/v3/smtp/email",json.dumps(content),
+                               {"api-key":api_key, "Content-Type":"application/json"})
+            result = connection.getresponse()
+            if result.status != 201:
+                raise RuntimeError("Reset email delivery failed")
+        finally:
+            connection.close()
+
+    def process():
+        try:
+            db.request_reset(email,deliver)
+        except Exception:
+            logging.warning("RupeeBloom reset delivery failed. Check sender and database settings.")
+        finally:
+            slots.release()
+
+    pool.submit(process)
+
+
+def recover():
+    st.subheader("Reset your password")
+    sender = st.secrets.get("RESET_FROM_EMAIL")
+    key = st.secrets.get("BREVO_API_KEY")
+    if sender and key:
+        st.caption("Request an email code, or use a backup code you already saved.")
+    else:
+        st.info("Email delivery is not configured yet. Use a backup code saved from Account security.")
+    email = st.text_input("Account email",max_chars=254,key="reset_email")
+    if sender and key:
+        if st.button("Send email code",width="stretch"):
+            try:
+                request_email(repository(),email,key,sender)
+                st.success("If the account is eligible, check your inbox and spam folder. "
+                           "Use the latest code within 10 minutes. Wait a minute before resending.")
+            except Exception:
+                st.error("Email recovery is temporarily unavailable. Try again later.")
+    with st.form("password_reset",clear_on_submit=True):
+        code = st.text_input("Email or backup code" if sender and key else "Backup code",
+                             type="password",max_chars=64)
+        password = st.text_input("New password",type="password",max_chars=128,
+                                 placeholder="At least 12 characters")
+        confirm = st.text_input("Confirm new password",type="password",max_chars=128)
+        submitted = st.form_submit_button("Reset password",type="primary",width="stretch")
+    if submitted:
+        try:
+            repository().reset_password(email,code,password,confirm)
+        except ValueError as error:
+            st.error(str(error))
+        except Exception:
+            st.error("Unable to reset your password. Try again later.")
+        else:
+            state.clear()
+            state.password_changed = True
+            st.rerun()
+    if st.button("Back to sign in",width="stretch"):
+        leave()
+
+
+def security():
+    with st.expander("Account security · Create a backup code"):
+        st.caption("Save this one-time code in a password manager. It lasts one year. "
+                   "A new code replaces the old one.")
+        with st.form("make_backup",clear_on_submit=True):
+            password = st.text_input("Current password",type="password",max_chars=128)
+            make = st.form_submit_button("Generate backup code")
+        if make:
+            try:
+                code = repository().backup_code(state.uid,password)
+            except ValueError as error:
+                st.error(str(error))
+            except Exception:
+                st.error("Unable to generate a code right now.")
+            else:
+                st.warning("Copy this code now. It won't be shown again after you leave this screen.")
+                st.code(code, language=None)
+                st.button("I saved it · Hide code")
+
+
 def welcome():
     st.markdown("""<style>
     .block-container{max-width:560px;padding-top:6vh}
@@ -45,6 +152,11 @@ def welcome():
     except FileNotFoundError:
         configured = False
     if configured:
+        if state.get("recover"):
+            recover()
+            return
+        if state.pop("password_changed",False):
+            st.success("Password updated. Sign in again and create a fresh backup code.")
         option = st.radio("Account",["Sign in","Register"],horizontal=True,label_visibility="collapsed")
         register = option=="Register"
         with st.form("auth",clear_on_submit=True):
@@ -68,6 +180,9 @@ def welcome():
                 st.error("Unable to open your account. Check the database connection and app settings.")
             else:
                 start(uid)
+        if not register and st.button("Forgot password?",type="tertiary"):
+            state.recover = True
+            st.rerun()
     else:
         st.info("Demo mode. The owner must configure private storage before registration is enabled.")
     if st.button("Explore demo with sample data",width="stretch"):
@@ -95,6 +210,8 @@ else:
         if st.button("Return to sign in"):
             leave()
         st.stop()
+
+    security()
 
 event=dashboard(profile=profile,reply=state.get("reply"),key=state.component,default=None)
 if isinstance(event,dict) and event.get("nonce") and event["nonce"]!=state.get("processed"):
