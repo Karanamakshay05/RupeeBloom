@@ -6,20 +6,25 @@ from store import Store, today
 
 
 class StoreTests(unittest.TestCase):
+    def register(self, name, email, password, code=""):
+        inbox = {}
+        pending = self.db.begin_signup(name,email,password,code,inbox.__setitem__)
+        return self.db.verify_signup(pending,inbox[email])
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.code = secrets.token_urlsafe(32)
         self.password = secrets.token_urlsafe(24)
         self.db = Store("local", Fernet.generate_key(), self.code, folder.name + "/test.db")
-        self.u = self.db.register("User", "u@example.test", self.password)
+        self.u = self.register("User", "u@example.test", self.password)
 
     def test_credentials(self):
         self.assertEqual(self.u,self.db.login("u@example.test",self.password))
         with self.assertRaises(ValueError):
             self.db.login("u@example.test","incorrect")
         with self.assertRaises(ValueError):
-            self.db.register("User","u@example.test",self.password)
+            self.register("User","u@example.test",self.password)
 
     def test_persistence_and_stale_write(self):
         record=self.db.handle(self.u,"load")
@@ -38,7 +43,7 @@ class StoreTests(unittest.TestCase):
     def test_admin_actions(self):
         with self.assertRaises(ValueError):
             self.db.handle(self.u,"report")
-        a=self.db.register("Admin","a@example.test",self.password,self.code)
+        a=self.register("Admin","a@example.test",self.password,self.code)
         self.db.handle(self.u,"feedback",dict(message="Help"))
         r=self.db.handle(a,"report")
         self.assertNotIn("vault",r["users"][0])
@@ -51,7 +56,7 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(self.db.handle(self.u,"load")["admin"])
 
     def test_backup_revokes_all_sessions_without_losing_finances(self):
-        admin = self.db.register("Owner","owner@example.test",self.password,self.code)
+        admin = self.register("Owner","owner@example.test",self.password,self.code)
         record = self.db.handle(admin,"load")
         record["data"]["opening"] = 19700
         self.db.handle(admin,"save",record)

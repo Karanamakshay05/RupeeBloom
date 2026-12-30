@@ -13,10 +13,10 @@ The product relies on manual records. A check-in records behaviour and cannot pr
 
 ### 2. Users and entry points
 
-- **Member.** A student or professional records rupee amounts, sets targets and maintains check-ins. Members register with a name, email and password. Opening cash can be set under Account. Reloading requires a new sign-in. Email is an identifier and is not verified.
+- **Member.** A student or professional records rupee amounts, sets targets and maintains check-ins. Members register with a name, email and password. Opening cash can be set under Account. Reloading requires a new sign-in. New members must verify their email before account creation. Existing accounts retain their sign-in method.
 - **Reviewer.** Choose Explore demo to open on Overview with realistic fictional Bengaluru expenses and a six-month chart. Demo changes stay in memory and disappear on reload. The simulated admin panel never controls live users.
 - **Administrator.** A signed-in member who registered using the private server admin code receives access to user status, feedback and usage metrics. The admin report excludes financial records.
-- **Release audience.** Initially owner-only. Authorize evaluator access before submission. The URL alone does not grant access to a private deployment.
+- **Release audience.** Reviewers can use the sample workspace when sharing settings allow access. Personal records require sign-in.
 
 ### 3. Functional scope and acceptance criteria
 
@@ -30,6 +30,12 @@ The product relies on manual records. A check-in records behaviour and cannot pr
 | Wealth | Show cash, transfers at cost, other assets and debts. Record dated valuations and inspect 3, 6 or 12 months | A second valuation for the same item replaces the first from its effective date. Earlier months remain unchanged. |
 | Admin | Review aggregate usage, export CSV, pause and restore users, resolve and reopen complaints | A paused user cannot read or write records. A regular member cannot request admin data. The admin cannot pause their own account. |
 
+#### Email verification and account recovery
+
+- Registration requests an eight-digit code through Brevo. Keep the original tab open. Only successful verification creates an account and signs the user in. This also applies to new administrators. A failed send, expired code or incorrect entry must never create a user.
+- Codes expire in ten minutes, allow five guesses and are replaced on resend. Wait at least one minute between sends. Each flow allows three requests per address per hour. Signup and recovery codes serve separate purposes.
+- Forgot password accepts a recovery email code or a saved single-use backup code. Changing the password invalidates old sessions on their next server request. It preserves finances and permissions.
+
 ### 4. Data model and calculations
 
 Streamlit hosts the React dashboard as a custom component. Python processes its events. PostgreSQL in the cloud or SQLite locally stores one versioned profile per site user plus feedback records. The server validates typed fields and rejects stale revisions so a second tab cannot silently overwrite changes.
@@ -37,6 +43,7 @@ Streamlit hosts the React dashboard as a custom component. Python processes its 
 | Entity | Fields and constraints |
 | --- | --- |
 | Account | Site-scoped ID, display name, last active date, lock status, revision, aggregate statistics, encrypted financial profile |
+| Pending registration | Server session holds validated details and password hash. The database keeps a keyed email identifier, challenge ID, code proof and rate counters. |
 | Ledger row | ID, description, category, type, date, positive integer paise |
 | Habit | ID, name, start date, frequency, reminder setting and check-in dates |
 | Goal | ID, name, positive target, nonnegative saved amount and due date |

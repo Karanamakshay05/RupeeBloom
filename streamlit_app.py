@@ -14,8 +14,8 @@ import streamlit.components.v1 as components
 
 import store
 
-# A warm Streamlit worker can retain the pre-recovery module during a code update.
-if not callable(getattr(store.Store, "request_reset", None)):
+# A warm Streamlit worker can retain the pre-verification module during a code update.
+if not callable(getattr(store.Store, "verify_signup", None)):
     import importlib
     importlib.reload(store)
 
@@ -36,7 +36,7 @@ def repository():
     # Keep the actual credentials out of the cache key, but notice rotated settings.
     from hashlib import sha256
     version = sha256(json.dumps(config).encode()).hexdigest()
-    return _open_store(("recovery-v2", version), *config)
+    return _open_store(("signup-v1", version), *config)
 
 
 def leave():
@@ -58,6 +58,85 @@ def outbox():
     return ThreadPoolExecutor(max_workers=2), BoundedSemaphore(12)
 
 
+def send_mail(api_key, sender, address, subject, message, purpose, reference):
+    content = {
+        "sender": {"name": "RupeeBloom", "email": sender.strip()},
+        "to": [{"email": address}], "subject": subject, "textContent": message,
+    }
+    connection = HTTPSConnection("api.brevo.com", timeout=10)
+    try:
+        connection.request("POST", "/v3/smtp/email", json.dumps(content),
+                           {"api-key": api_key.strip(), "Content-Type": "application/json",
+                            "Accept": "application/json"})
+        response = connection.getresponse()
+        if response.status != 201:
+            logging.warning("RupeeBloom %s %s Brevo HTTP %s", purpose, reference, response.status)
+            raise RuntimeError("Provider rejected message")
+        logging.info("RupeeBloom %s %s Brevo accepted", purpose, reference)
+    finally:
+        connection.close()
+
+
+def signup(details=None):
+    key = st.secrets.get("BREVO_API_KEY", "").strip()
+    sender = st.secrets.get("RESET_FROM_EMAIL", "").strip()
+    if not key or not sender:
+        st.error("Registration needs email verification. Ask the owner to configure email delivery.")
+        return
+    reference = uuid.uuid4().hex[:12]
+
+    def deliver(address, code):
+        send_mail(key, sender, address, "Verify your RupeeBloom email",
+                  f"Your RupeeBloom registration code is {code}. It expires in 10 minutes. "
+                  "Enter it in the original registration tab. Never share this code. "
+                  "If you did not request an account, ignore this email.",
+                  "signup", reference)
+    try:
+        with st.spinner("Sending verification email…"):
+            db = repository()
+            if details is None:
+                db.send_signup(state.pending_signup, deliver)
+                state.resent_signup = True
+            else:
+                state.pending_signup = db.begin_signup(*details, deliver)
+    except ValueError as error:
+        st.error(str(error))
+    except Exception as exc:
+        logging.warning("RupeeBloom signup %s failed (%s)", reference, type(exc).__name__)
+        st.error("Could not send your code. Wait a minute and try again.")
+        st.caption(f"Request reference · {reference}")
+    else:
+        st.rerun()
+
+
+def verify_email():
+    st.subheader("Verify your email")
+    if state.pop("resent_signup", False):
+        st.success("New code sent. Use the latest email.")
+    st.text("Code sent to " + state.pending_signup["email"])
+    st.caption("Keep this tab open. Check your inbox and spam folder. Only the latest code works, "
+               "for 10 minutes and up to five attempts.")
+    with st.form("verify_signup", clear_on_submit=True):
+        token = st.text_input("8-digit verification code", autocomplete="one-time-code",
+                              max_chars=8, type="password")
+        submit = st.form_submit_button("Verify and create account", type="primary", width="stretch")
+    if submit:
+        try:
+            session = repository().verify_signup(state.pending_signup, token)
+        except ValueError as error:
+            st.error(str(error))
+        except Exception as exc:
+            logging.warning("RupeeBloom signup verification failed (%s)", type(exc).__name__)
+            st.error("Could not complete registration. Try again or sign in if already registered.")
+        else:
+            start(session)
+    if st.button("Resend code", width="stretch"):
+        signup()
+    st.caption("Wait 60 seconds between codes. Limit of three requests per hour.")
+    if st.button("Change email or return to sign in", width="stretch"):
+        leave()
+
+
 def request_email(db, email, api_key, sender, reference):
     """Wait for storage, keeping the mail provider's timing off the public screen."""
     pool, slots = outbox()
@@ -70,29 +149,10 @@ def request_email(db, email, api_key, sender, reference):
     def deliver(address, code):
         # Store.request_reset calls this only AFTER the recovery row commits.
         stored.set_result(None)
-        content = {
-            "sender": {"name": "RupeeBloom", "email": sender.strip()},
-            "to": [{"email": address}],
-            "subject": "Your RupeeBloom password reset code",
-            "textContent": (
-                f"Your RupeeBloom password reset code is {code}. It expires in 10 minutes. "
-                "Use it only in the app. Do not share it. If you did not request this, "
-                "ignore the message. Your password has not changed."
-            ),
-        }
-        connection = HTTPSConnection("api.brevo.com", timeout=10)
-        try:
-            connection.request("POST", "/v3/smtp/email", json.dumps(content),
-                               {"api-key": api_key.strip(), "Content-Type": "application/json",
-                                "Accept": "application/json"})
-            response = connection.getresponse()
-            # Never print a provider response body, email address, code or API key.
-            if response.status != 201:
-                logging.warning("RupeeBloom reset %s Brevo HTTP %s", reference, response.status)
-                raise RuntimeError("Provider rejected message")
-            logging.info("RupeeBloom reset %s Brevo accepted", reference)
-        finally:
-            connection.close()
+        send_mail(api_key, sender, address, "Your RupeeBloom password reset code",
+                  f"Your RupeeBloom password reset code is {code}. It expires in 10 minutes. "
+                  "Use it only in the app. Do not share it. If you did not request this, "
+                  "ignore the message. Your password has not changed.", "reset", reference)
 
     def process():
         try:
@@ -208,6 +268,9 @@ def welcome():
     except FileNotFoundError:
         configured = False
     if configured:
+        if state.get("pending_signup"):
+            verify_email()
+            return
         if state.get("recover"):
             recover()
             return
@@ -215,7 +278,9 @@ def welcome():
             st.success("Password updated. Sign in again and create a fresh backup code.")
         option = st.radio("Account",["Sign in","Register"],horizontal=True,label_visibility="collapsed")
         register = option=="Register"
-        with st.form("auth",clear_on_submit=True):
+        if register:
+            st.caption("Verify your email with an 8-digit code to create your account.")
+        with st.form("registration" if register else "auth",clear_on_submit=True):
             if register:
                 name = st.text_input("Name",max_chars=64)
             email = st.text_input("Email",max_chars=254)
@@ -224,12 +289,13 @@ def welcome():
             if register:
                 with st.expander("Administrator setup (optional)"):
                     code = st.text_input("Private administrator code",type="password",max_chars=120)
-            submitted = st.form_submit_button("Create account" if register else "Sign in",
+            submitted = st.form_submit_button("Send verification code" if register else "Sign in",
                                               type="primary",width="stretch")
-        if submitted:
+        if submitted and register:
+            signup((name, email, password, code))
+        elif submitted:
             try:
-                db = repository()
-                uid = db.register(name,email,password,code) if register else db.login(email,password)
+                uid = repository().login(email,password)
             except ValueError as error:
                 st.error(str(error))
             except Exception:

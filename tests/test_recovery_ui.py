@@ -25,7 +25,9 @@ class RecoveryUI(unittest.TestCase):
         key = Fernet.generate_key().decode()
         admin = secrets.token_urlsafe(32)
         self.db = store.Store("local", key, admin, str(Path(temp.name) / "qa.db"))
-        self.session = self.db.register("Member", self.email, self.password)
+        inbox = {}
+        pending = self.db.begin_signup("Member", self.email, self.password, "", inbox.__setitem__)
+        self.session = self.db.verify_signup(pending, inbox[self.email])
         self.settings = dict(DATABASE_URL="local", VAULT_KEY=key, ADMIN_CODE=admin,
                              RESET_FROM_EMAIL="sender@example.test", BREVO_API_KEY="test-only")
         self.provider = self.enterContext(patch("http.client.HTTPSConnection")).return_value

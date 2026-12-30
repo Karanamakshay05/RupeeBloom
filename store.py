@@ -122,6 +122,11 @@ class Store:
                 backup TEXT, backup_until BIGINT DEFAULT 0, backup_attempts INTEGER DEFAULT 0,
                 backup_retry BIGINT DEFAULT 0)""")
 
+            sql("""CREATE TABLE IF NOT EXISTS rb_signup (
+                tag TEXT PRIMARY KEY, challenge TEXT NOT NULL, proof TEXT,
+                sent_at BIGINT NOT NULL, window_start BIGINT NOT NULL,
+                requests INTEGER NOT NULL, attempts INTEGER NOT NULL)""")
+
     @contextmanager
     def connect(self):
         local = self.url == "local"
@@ -141,22 +146,72 @@ class Store:
     def encrypt(self, uid, data):
         return self.cipher.encrypt(json.dumps([uid,data]).encode()).decode()
 
-    def register(self, name, email, password, code=""):
+    def begin_signup(self, name, email, password, admin_code, deliver):
         email = text(email,254).lower()
         require(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email),"Enter a valid email address.")
         require(12 <= len(password) <= 128, "Use 12–128 characters for your password.")
-        admin = bool(code) and hmac.compare_digest(code.encode(),self.code.encode())
-        require(not code or admin, "Invalid administrator code.")
-        uid = uuid.uuid4().hex
-        hashed = HASHER.hash(password)
-        data = dict(name=text(name),opening=0,tx=[],habits=[],goals=[],assets=[])
+        admin = bool(admin_code) and hmac.compare_digest(admin_code.encode(),self.code.encode())
+        require(not admin_code or admin, "Invalid administrator code.")
+        # Kept only in server session state. Never retain the raw password or admin code.
+        pending = dict(name=text(name), email=email, hashed=HASHER.hash(password), admin=admin)
+        self.send_signup(pending, deliver)
+        return pending
+
+    def send_signup(self, pending, deliver):
+        now = int(time.time())
+        tag = self._proof(pending["email"], "signup-address", "", "")
+        challenge = uuid.uuid4().hex
+        code = f"{secrets.randbelow(100_000_000):08d}"
+        details = {k: pending[k] for k in ("name","email","hashed","admin")}
+        proof = self._proof(challenge, "signup", details, code)
         with self.connect() as sql:
-            result = sql("""INSERT INTO rb_users(uid,name,email,passhash,admin,vault,seen,stats)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(email) DO NOTHING""",
-                uid,data["name"],email,hashed,int(admin),
-                self.encrypt(uid,data),str(today()),json.dumps(validate(data)))
-            require(result.rowcount == 1, "Could not create this account. Try signing in.")
-        return self._session(uid,hashed)
+            sql("DELETE FROM rb_signup WHERE sent_at<=?", now-3600)
+            existing = sql("SELECT 1 FROM rb_users WHERE email=?",pending["email"]).fetchone()
+            require(not existing, "This email is already registered. Sign in or use Forgot password.")
+            changed = sql("""INSERT INTO rb_signup
+                (tag,challenge,proof,sent_at,window_start,requests,attempts)
+                VALUES(?,?,?,?,?,1,0)
+                ON CONFLICT(tag) DO UPDATE SET challenge=excluded.challenge,proof=excluded.proof,
+                    sent_at=excluded.sent_at,attempts=0,
+                    requests=CASE WHEN rb_signup.window_start<=? THEN 1 ELSE rb_signup.requests+1 END,
+                    window_start=CASE WHEN rb_signup.window_start<=? THEN excluded.window_start ELSE rb_signup.window_start END
+                WHERE rb_signup.sent_at<=? AND (rb_signup.window_start<=? OR rb_signup.requests<3)""",
+                tag,challenge,proof,now,now,now-3600,now-3600,now-60,now-3600)
+            require(changed.rowcount==1, "Wait 60 seconds between codes. Limit of three requests per hour.")
+        try:
+            deliver(pending["email"], code)
+        except Exception:
+            with self.connect() as sql:
+                sql("UPDATE rb_signup SET proof=NULL WHERE tag=? AND challenge=?",tag,challenge)
+            raise
+        pending["challenge"] = challenge
+
+    def verify_signup(self, pending, code):
+        error = "Invalid or expired code. Use the latest code in the tab where you requested it."
+        token = code.strip()
+        require(re.fullmatch(r"[0-9]{8}",token), "Enter the eight digits from your email.")
+        challenge = pending["challenge"]
+        details = {k: pending[k] for k in ("name","email","hashed","admin")}
+        tag = self._proof(details["email"], "signup-address", "", "")
+        with self.connect() as sql:
+            # Lock the challenge before checking it. Failed guesses commit, successful
+            # consumption and account creation either both commit or both roll back.
+            result = sql("""UPDATE rb_signup SET attempts=attempts+1
+                WHERE tag=? AND challenge=? AND sent_at>? AND attempts<5 AND proof IS NOT NULL""",
+                tag,challenge,int(time.time())-600)
+            require(result.rowcount==1,error)
+            proof = sql("SELECT proof FROM rb_signup WHERE tag=?",tag).fetchone()["proof"]
+            if hmac.compare_digest(proof,self._proof(challenge,"signup",details,token)):
+                uid = uuid.uuid4().hex
+                data = dict(name=details["name"],opening=0,tx=[],habits=[],goals=[],assets=[])
+                result = sql("""INSERT INTO rb_users(uid,name,email,passhash,admin,vault,seen,stats)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(email) DO NOTHING""",
+                    uid,data["name"],details["email"],details["hashed"],int(details["admin"]),
+                    self.encrypt(uid,data),str(today()),json.dumps(validate(data)))
+                require(result.rowcount==1, "Account already exists. Try signing in.")
+                sql("DELETE FROM rb_signup WHERE tag=?",tag)
+                return self._session(uid,details["hashed"])
+        raise ValueError(error)
 
     def login(self, email, password):
         now = int(time.time())
