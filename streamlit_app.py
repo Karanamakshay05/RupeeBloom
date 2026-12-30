@@ -1,8 +1,9 @@
 """Streamlit entry point. The bundled React component never receives database secrets."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.client import HTTPSConnection
 import json
 import logging
+import re
 from threading import BoundedSemaphore
 from pathlib import Path
 import time
@@ -11,7 +12,12 @@ import uuid
 import streamlit as st
 import streamlit.components.v1 as components
 
-from store import Store
+import store
+
+# A warm Streamlit worker can retain the pre-recovery module during a code update.
+if not callable(getattr(store.Store, "request_reset", None)):
+    import importlib
+    importlib.reload(store)
 
 st.set_page_config(page_title="RupeeBloom", page_icon="🌱", layout="wide")
 ROOT = Path(__file__).resolve().parent
@@ -20,8 +26,17 @@ state = st.session_state
 
 
 @st.cache_resource
+def _open_store(version, _url, _key, _admin):
+    # Version the cached instance independently of changes to this factory.
+    return store.Store(_url, _key, _admin)
+
+
 def repository():
-    return Store(st.secrets["DATABASE_URL"], st.secrets["VAULT_KEY"], st.secrets["ADMIN_CODE"])
+    config = (st.secrets["DATABASE_URL"], st.secrets["VAULT_KEY"], st.secrets["ADMIN_CODE"])
+    # Keep the actual credentials out of the cache key, but notice rotated settings.
+    from hashlib import sha256
+    version = sha256(json.dumps(config).encode()).hexdigest()
+    return _open_store(("recovery-v2", version), *config)
 
 
 def leave():
@@ -43,14 +58,20 @@ def outbox():
     return ThreadPoolExecutor(max_workers=2), BoundedSemaphore(12)
 
 
-def request_email(db, email, api_key, sender):
+def request_email(db, email, api_key, sender, reference):
+    """Wait for storage, keeping the mail provider's timing off the public screen."""
     pool, slots = outbox()
     if not slots.acquire(blocking=False):
-        return
+        raise RuntimeError("Recovery service busy")
+
+    stored = Future()
+    started = time.monotonic()
 
     def deliver(address, code):
+        # Store.request_reset calls this only AFTER the recovery row commits.
+        stored.set_result(None)
         content = {
-            "sender": {"name": "RupeeBloom", "email": sender},
+            "sender": {"name": "RupeeBloom", "email": sender.strip()},
             "to": [{"email": address}],
             "subject": "Your RupeeBloom password reset code",
             "textContent": (
@@ -59,50 +80,85 @@ def request_email(db, email, api_key, sender):
                 "ignore the message. Your password has not changed."
             ),
         }
-        connection = HTTPSConnection("api.brevo.com",timeout=10)
+        connection = HTTPSConnection("api.brevo.com", timeout=10)
         try:
-            connection.request("POST","/v3/smtp/email",json.dumps(content),
-                               {"api-key":api_key, "Content-Type":"application/json"})
-            result = connection.getresponse()
-            if result.status != 201:
-                raise RuntimeError("Reset email delivery failed")
+            connection.request("POST", "/v3/smtp/email", json.dumps(content),
+                               {"api-key": api_key.strip(), "Content-Type": "application/json",
+                                "Accept": "application/json"})
+            response = connection.getresponse()
+            # Never print a provider response body, email address, code or API key.
+            if response.status != 201:
+                logging.warning("RupeeBloom reset %s Brevo HTTP %s", reference, response.status)
+                raise RuntimeError("Provider rejected message")
+            logging.info("RupeeBloom reset %s Brevo accepted", reference)
         finally:
             connection.close()
 
     def process():
         try:
-            db.request_reset(email,deliver)
-        except Exception:
-            logging.warning("RupeeBloom reset delivery failed. Check sender and database settings.")
+            db.request_reset(email, deliver)
+            if not stored.done():
+                # Also use the neutral acknowledgement for unknown and throttled accounts.
+                logging.info("RupeeBloom reset %s no email scheduled", reference)
+                stored.set_result(None)
+        except Exception as exc:
+            if not stored.done():
+                stored.set_exception(exc)
+            else:
+                logging.warning("RupeeBloom reset %s delivery error (%s)",
+                                reference, type(exc).__name__)
         finally:
             slots.release()
 
-    pool.submit(process)
+    try:
+        pool.submit(process)
+    except Exception:
+        slots.release()
+        raise
+    stored.result(timeout=20)
+    time.sleep(max(0, 1.0 - (time.monotonic() - started)))
 
 
 def recover():
     st.subheader("Reset your password")
     sender = st.secrets.get("RESET_FROM_EMAIL")
     key = st.secrets.get("BREVO_API_KEY")
-    if sender and key:
-        st.caption("Request an email code, or use a backup code you already saved.")
-    else:
+    use_request_form = sender and key and not st.checkbox("I already have an email or backup code")
+    if use_request_form:
+        st.caption("Request a code at your registered email. Only the latest email code works.")
+        # Submit the email and button as one event, including after browser autofill.
+        with st.form("request_reset_v2"):
+            email = st.text_input("Account email", max_chars=254, key="reset_email",
+                                  autocomplete="email")
+            send = st.form_submit_button("Send email code", width="stretch")
+        if send:
+            address = email.strip().lower()
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", address):
+                st.error("Enter your complete registered email address.")
+            else:
+                reference = uuid.uuid4().hex[:12]
+                try:
+                    with st.spinner("Processing request…"):
+                        request_email(repository(), address, key, sender, reference)
+                except Exception as exc:
+                    logging.warning("RupeeBloom reset %s storage/queue error (%s)",
+                                    reference, type(exc).__name__)
+                    st.error("We couldn't confirm your request. Try again later or use a backup code.")
+                else:
+                    st.info("If eligible, check your inbox and spam. Codes expire in 10 minutes. "
+                            "Wait at least a minute between requests. Limit of three per hour.")
+                st.caption(f"Request reference · {reference}")
+    elif not (sender and key):
         st.info("Email delivery is not configured yet. Use a backup code saved from Account security.")
-    email = st.text_input("Account email",max_chars=254,key="reset_email")
-    if sender and key:
-        if st.button("Send email code",width="stretch"):
-            try:
-                request_email(repository(),email,key,sender)
-                st.success("If the account is eligible, check your inbox and spam folder. "
-                           "Use the latest code within 10 minutes. Wait a minute before resending.")
-            except Exception:
-                st.error("Email recovery is temporarily unavailable. Try again later.")
     with st.form("password_reset",clear_on_submit=True):
+        if not use_request_form:
+            email = st.text_input("Account email", max_chars=254, key="existing_code_email",
+                                  autocomplete="email")
         code = st.text_input("Email or backup code" if sender and key else "Backup code",
-                             type="password",max_chars=64)
-        password = st.text_input("New password",type="password",max_chars=128,
+                             type="password",max_chars=64,autocomplete="one-time-code")
+        password = st.text_input("New password",type="password",max_chars=128,autocomplete="new-password",
                                  placeholder="At least 12 characters")
-        confirm = st.text_input("Confirm new password",type="password",max_chars=128)
+        confirm = st.text_input("Confirm new password",type="password",max_chars=128,autocomplete="new-password")
         submitted = st.form_submit_button("Reset password",type="primary",width="stretch")
     if submitted:
         try:
